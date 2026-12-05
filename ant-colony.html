@@ -1,0 +1,950 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>アリの巣シミュレーション：渋滞診断・改善版</title>
+<style>
+:root{--bg:#f4efe6;--fg:#2b2118;--card:#fffaf1;--bd:#d9cdb8;--ac:#b5651d;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#17120e;--fg:#eadfce;--card:#221a14;--bd:#3a2d22;--ac:#e0944a}}
+:root[data-theme="dark"]{--bg:#17120e;--fg:#eadfce;--card:#221a14;--bd:#3a2d22;--ac:#e0944a}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif}
+.wrap{max-width:920px;margin:0 auto;padding:12px}
+h1{font-size:18px;margin:4px 0 8px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:8px 10px;margin:8px 0}
+canvas{display:block;width:100%;border-radius:8px;background:#000}
+.cap{font-size:12px;opacity:.7;margin:2px 0 4px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+label{display:flex;align-items:center;gap:6px}
+.st{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:2px 12px;font-variant-numeric:tabular-nums}
+.st b{color:var(--ac)}
+.lg span{display:inline-block;width:10px;height:10px;margin:0 3px 0 10px;border-radius:2px}
+</style></head><body><div class="wrap">
+<h1>🐜 アリの巣シミュレーション</h1>
+<div class="cap">自律食料管理 × 局所交通制御（検証版）</div>
+<div class="card"><div class="cap">地上（グリッド外で管理：昼夜・天気・天敵・エサ場。巣の入口とつながっています）</div><canvas id="sur" width="900" height="200"></canvas></div>
+<div class="card"><div class="cap">地下の巣（300×300グリッド）</div><canvas id="grid" width="900" height="900"></canvas>
+<div class="cap lg"><span style="background:#f2e8d5"></span>世話係<span style="background:#ff9d3a"></span>掘る<span style="background:#e84a3a"></span>土を運ぶ<span style="background:#7be07a"></span>採餌<span style="background:#38d6c8"></span>エサを運ぶ<span style="background:#b58cff"></span>埋め戻し<span style="background:#ff5c8a"></span>女王<span style="background:#e0aa3c"></span>貯蔵室(金=在庫)</div></div>
+<div class="card ctl">
+<button id="pp">一時停止</button><button id="rs">リセット</button>
+<label>速度<input id="sp" type="range" min="1" max="40" value="6"></label>
+<label>エサの豊富さ<input id="ab" type="range" min="3" max="30" value="10"></label>
+<button id="br">雨</button><button id="bp">天敵</button><button id="bf">エサを撒く</button><button id="bx">襲撃</button>
+<label><input id="cc" type="checkbox" checked>役割で色分け</label><label><input id="hm" type="checkbox">混雑の痕跡を表示</label><label><input id="pspace" type="checkbox" checked>パーソナルスペース</label><label><input id="autof" type="checkbox" checked>自律採餌・女王の栄養判断</label><label><input id="smartf" type="checkbox" checked>経験学習・予測制御</label><label><input id="dstore" type="checkbox" checked>需要連動の貯蔵室</label><label><input id="flowfix" type="checkbox" checked>渋滞改善（局所協調）</label></div>
+<div class="card st" id="info"></div>
+</div>
+<script>
+const W=300,H=300,N=W*H,MAX=3000,DAY=6000,D4=[[1,0],[-1,0],[0,1],[0,-1]],rnd=Math.random,$=i=>document.getElementById(i);
+const sc=$('sur').getContext('2d'),gx=$('grid').getContext('2d'),off=document.createElement('canvas');off.width=W;off.height=H;
+const ox=off.getContext('2d'),img=ox.createImageData(W,H),px=new Uint32Array(img.data.buffer);
+const C=(r,g,b)=>((255<<24)|(b<<16)|(g<<8)|r)>>>0;
+const TC=[0,C(34,24,18),C(58,50,34),C(70,48,40),C(84,50,70)],GOLD=C(224,172,60),base=new Uint32Array(N),planC=new Uint32Array(N);
+for(let i=0;i<N;i++){const y=(i/W)|0,n=rnd()*14-7,k=1-y/H*.45;base[i]=C((128+n)*k|0,(88+n)*k|0,(54+n)*k|0);planC[i]=C(120*k+30|0,120*k+40|0,130*k+40|0)}
+const stars=Array.from({length:50},()=>[rnd()*900,rnd()*120]);
+let grid,planMask,planType,tmp=new Uint8Array(N),dE=new Int16Array(N),dF=new Int16Array(N),dS=new Int16Array(N),qu=new Int32Array(N),broodAt,fm=new Uint8Array(N);
+let entered=0,foes=[],dEn=new Int16Array(N).fill(-1),threat=0,raidT=20000,doorAlarm=0,queenHp=80,queenDead=0,raids=0,repelled=0,lostW=0,lostS=0,lostB=0,lostF=0,enRet=0,cseen=new Uint8Array(N),dQ=new Int16Array(N).fill(-1),queenA=null,qMoving=0,lastMove=0,roleSwaps=0,merges=0,qMoves=0,passes=0,dD=new Int16Array(N).fill(-1),spoil=0,cntN={dig:0,for:0,fill:0},fCount=0,occA=new Array(N).fill(null),idc=0,swaps=0,occ=new Uint8Array(N),jam=new Uint16Array(N),jamMax=0,hot=-1,widens=0,blockEv=0,layRate=1,inAcc=0,ir=0,dBr=new Int16Array(N).fill(-1),wk=new Uint8Array(N),links=0,ltmp=new Int16Array(N).fill(-1),heat=new Uint32Array(N),bornT=new Int32Array(N),dB=new Int16Array(N),popAvg=12,fillOn=0,filled=0;
+let ants,brood,openList,storage,broodCells,room,ent,pending,pendT,T,food,soilOut,dirty,lastB,layT,qi,cnt,S;
+// Per-cell congestion traces: deposited on blocked movement and evaporated over time.
+const congestion=new Uint8Array(N);
+let localDetours=0, localBacktracks=0, localFlowMoves=0, localBlockEvents=0;
+let trainMoves=0,chainRescues=0,yieldedMoves=0,reliefDoors=0,reliefAttempts=0,trainBudget=24;
+// Fixes are guarded so the reference code is still executable as a control.
+let flowFixOn=true;
+let vacancyRescues=0,vacancyMoved=0,vacancyFails=0,trafficDeferrals=0,returnDiversions=0;
+let stalledForagers=0,blockedByAnt=0,blockedWithoutRoute=0,blockedByMoveRule=0;
+let digDemotions=0,fillDemotions=0,frontierBlocked=0;
+const vacParent=new Int32Array(N),vacSeen=new Int32Array(N);let vacStamp=0;
+let vacancyBudget=10;
+let personalSpaceOn=true,spaceRepositions=0,spaceSettles=0,spaceDoorClears=0;
+const reliefParent=new Int32Array(N),reliefLast=new Int32Array(N),reliefMask=new Uint8Array(N);
+const sc4=[0,0,0,0];
+// No worker reads colony population, global intake, or the true food balance to choose a role.
+// The single global food ledger remains the physical resource used by the legacy simulator;
+// visits to a storage/queen-room cell are an explicit local *proxy* for perceiving its availability.
+const FOOD_POLICY={storageHorizon:4400,storageMin:9,storageMax:750,storageAlpha:.075,
+ samplePeriod:35,contactAlpha:.22,stockAlpha:.30,forageRefractory:800};
+let autonomousFoodOn=true,smartFoodOn=true,demandStorageOn=true,physicalNeedEMA=.008,physicalNeedBatch=0;
+let storageGoal=9,storageRecycles=0,forageChoices=0,foodObservations=0,contactsShared=0,queenSignal=.35;
+let smartSuccess=0,smartFailures=0,smartSuppressedDig=0,smartSupplyTrend=0,queenSeenFood=-1,queenSeenAt=-1;
+const clamp01=x=>Math.max(0,Math.min(1,x));
+// World-level aggregate is used ONLY by the construction planner, never by individual workers.
+function storageDemandTarget(){
+ const raw=Math.ceil((physicalNeedEMA*FOOD_POLICY.storageHorizon-15)/4);
+ const safe=Math.ceil((Math.max(0,food*1.07)-15)/4);
+ return Math.max(FOOD_POLICY.storageMin,Math.min(FOOD_POLICY.storageMax,Math.max(raw,safe)));
+}
+function foodContact(a){
+ if(!autonomousFoodOn||a.dead||a.s===5)return;
+ const i=a.y*W+a.x;
+ let carried=0,working=0,broodSeen=broodAt[i]?1:0,store=grid[i]===2||grid[i]===4;
+ let peerStock=0,peerNeed=0,peerSupply=0,peers=0,departing=0;
+ for(const j of nbr(i)){
+  if(broodAt[j])broodSeen++;
+  if(grid[j]===2||grid[j]===4)store=true;
+  const b=occA[j];if(!b||b===queenA||b.en||b.dead||b.s===5)continue;
+  peers++;peerStock+=b.fs;peerNeed+=b.fn;peerSupply+=b.fi;
+  if(b.s===6&&b.c>0)carried++;
+  if(b.s===4||b.s===5)departing++;
+  if(b.s!==0)working++;
+ }
+ // Sense local demand from nearby mouths (especially brood), not global counts.
+ const sensedNeed=clamp01(.12+broodSeen*.17+peers*.045+working*.02);
+ const sensedSupply=clamp01(carried*.85+(peers?peerSupply/peers*.25:0));
+ a.fn+=.18*(sensedNeed-a.fn);
+ a.fi+=.20*(sensedSupply-a.fi);
+ if(store){
+  // Proxy: food is a single ledger, so the locally visible pantry exposes a demand-scaled food availability cue.
+  a.fs+=FOOD_POLICY.stockAlpha*(clamp01(food/(food+300*(a.fn+.08)+1))-a.fs);
+  a.lastStore=T;foodObservations++;
+ }else if(peers){
+  a.fs+=FOOD_POLICY.contactAlpha*(peerStock/peers-a.fs);
+  a.fn+=.08*(peerNeed/peers-a.fn);
+  a.fi+=.08*(peerSupply/peers-a.fi);
+  contactsShared++;
+ }
+ // A per-agent short-horizon forecast, dimensionless: expected demand minus
+ // expected food arrivals, offset by personally observed/communicated reserve.
+ a.forecast=clamp01(.50+.9*a.fi-.8*a.fn+.95*(a.fs-.45));
+ a.foragerPeers=departing;
+}
+function queenFoodSense(){
+ if(!autonomousFoodOn)return;
+ const j=qi;let stock=0,supply=0,demand=0,n=0;
+ for(const p of nbr(j)){
+  const a=occA[p];if(!a||a===queenA||a.en||a.dead||a.s===5)continue;
+  n++;stock+=a.fs;supply+=a.fi;demand+=a.fn;
+ }
+ if(n){const v=clamp01(.50+.9*supply/n-.8*demand/n+.95*(stock/n-.45));
+  queenSignal+=.07*(v-queenSignal);}
+ // Fallback to the queen's own local pantry observation, not the remote total if away.
+ if(grid[qi]===4||grid[qi]===2)queenSignal+=.035*(clamp01(food/(food+125))-queenSignal);
+}
+// SmartFood: Every working ant maintains a local, stale-able forecast. The true
+// food ledger is only observed while physically next to a food/queen-room cell.
+// Supply information otherwise propagates by contact, not by reading global totals.
+function smartFoodContact(a){
+ if(!autonomousFoodOn||!smartFoodOn||a.dead||a.s===5)return;
+ const here=a.y*W+a.x;
+ let larvae=broodAt[here]?1:0, peers=0, peerNeed=0, peerSupply=0;
+ let peerStock=0,peerTrend=0, peerFull=0,peerConfidence=0, peerTraffic=0, inbound=0,outbound=0, diggers=0;
+ let store=grid[here]===2||grid[here]===4;
+ for(const j of nbr(here)){
+  if(broodAt[j])larvae++;
+  if(grid[j]===2||grid[j]===4)store=true;
+  const b=occA[j];if(!b||b===queenA||b.en||b.dead||b.s===5)continue;
+  // Contacts with stale scouts have lower influence than fresh observations.
+  const q=clamp01(b.confidence||.1);
+  peerNeed+=b.fn*q;peerSupply+=b.fi*q;peerStock+=b.fs*q;
+  peerTrend+=(b.stockTrend||0)*q;peerFull+=(b.fullSignal||0)*q;peerTraffic+=(b.traffic||0)*q;peerConfidence+=q;peers++;
+  if(b.s===6&&b.c>0)inbound++;
+  if(b.s===4)outbound++;
+  if(b.s>=1&&b.s<=3)diggers++;
+ }
+ const localNeed=clamp01(.09+.21*larvae+.033*peers);
+ // A returning carrier is fresh positive evidence; absence is not zero supply.
+ const localSupply=clamp01(.10*inbound + Math.min(.9,inbound*.55));
+ a.fn+=.14*(localNeed-a.fn);
+ a.fi+=.07*(localSupply-a.fi);
+ if(store){
+  const available=food; // Physical stock perceived only by visiting the pantry.
+  const observed=clamp01(available/(available+190*(a.fn+.16)+1));
+  if(a.stockSeenAt>=0&&T-a.stockSeenAt>=350){
+   const delta=(available-a.stockSeen)*1000/(T-a.stockSeenAt);
+   // Change in units per 1000 ticks, scaled and clipped to prevent oscillation.
+   const signal=Math.max(-1,Math.min(1,delta/24));
+   a.stockTrend+=.24*(signal-a.stockTrend);
+  }
+  if(a.stockSeenAt<0||T-a.stockSeenAt>=350){a.stockSeen=available;a.stockSeenAt=T}a.lastStore=T;
+  a.fs+=.36*(observed-a.fs);a.fullSignal+=.32*(clamp01((food/foodCap()-.55)/.40)-a.fullSignal);a.confidence=Math.min(1,a.confidence+.18);
+  foodObservations++;
+ }else if(peerConfidence>.05){
+  const w=Math.min(.20,.08+peerConfidence*.025);
+  a.fs+=w*(peerStock/peerConfidence-a.fs);
+  a.stockTrend+=w*(peerTrend/peerConfidence-a.stockTrend);
+  a.fullSignal+=w*(peerFull/peerConfidence-a.fullSignal);
+  a.fn+=.07*(peerNeed/peerConfidence-a.fn);
+  a.fi+=.12*(peerSupply/peerConfidence-a.fi);
+  a.confidence=Math.min(.85,a.confidence*.96+.09*Math.min(1,peerConfidence));
+   if(flowFixOn)a.traffic=clamp01(.94*a.traffic+.06*peerTraffic/peerConfidence);
+  contactsShared++;
+ }else{
+  // Information uncertainty increases without visits or contacts, but there is
+  // no automatic inference of famine from mere silence.
+  a.confidence*=.975;
+  a.stockTrend*=.985;a.fullSignal*=.985;if(flowFixOn)a.traffic*=.98;
+ }
+ if(inbound){a.fi=clamp01(a.fi+.16*inbound);a.confidence=Math.min(1,a.confidence+.04)}
+ a.fullSignal=clamp01(a.fullSignal);
+ a.fs=clamp01(a.fs);a.fn=clamp01(a.fn);a.fi=clamp01(a.fi);
+ const predicted=clamp01(.48+ .75*(a.fs-.45)+.26*a.stockTrend
+                 +.36*a.fi-.65*a.fn);
+ const certainty=.38+.62*a.confidence;
+ a.forecast=clamp01(.50+certainty*(predicted-.50));
+ a.scarcity=clamp01(.52-.74*(a.fs-.40)-.24*a.stockTrend
+                    +.52*(a.fn-.22)-.20*a.fi);
+ a.foragerPeers=outbound;
+ a.diggingPeers=diggers;
+}
+function smartChoose(a){
+ smartFoodContact(a);
+ const canF=S.canForage();
+ const need=clamp01(.45*(1-a.forecast)+.55*a.scarcity);
+ const recentSuccess=.76+.40*a.tripSuccess;
+ // Memory of success changes the preference, not the physical possibility.
+ let pF=(.075+.64*need)*recentSuccess/(.78+.40*a.tf);
+ // Saturation inhibits redundant recruitment; scarcity overrides this signal.
+ pF*=1-(.095*(1-need)*Math.min(3,a.foragerPeers));
+ // A full pantry redirects labour into making room instead of gathering food
+ // that the shared physical storage model would simply discard.
+ pF*=1-.78*a.fullSignal;
+ // Local congestion estimates circulate by contact. A hungry colony may still
+ // recruit, but an idle worker avoids joining a nearly stationary queue.
+ if(flowFixOn){const crowd=clamp01(Math.max(a.traffic||0,
+     Math.max(0,...nbr(a.y*W+a.x).map(j=>congestion[j]/180))));
+  const restraint=.12*(1-.75*need)*crowd;
+  if(restraint>.04)trafficDeferrals++;
+  pF*=1-restraint;
+ }
+ if(a.scarcity<.27&&a.stockTrend>=0)pF*=.35;
+ if(!canF||T<a.nextForage)pF=0;
+ pF=clamp01(pF);
+ const here=a.y*W+a.x;
+ const resourceSafety=clamp01(.40*a.fs+.45*a.forecast+.15*Math.max(0,a.stockTrend));
+ const dLocal=a.diggingPeers||0;
+ // Workers don't see a global construction quota; local construction is
+ // interrupted when their expected food balance is poor.
+ const pD=dF[here]>=0 ? (.075+.18*resourceSafety*resourceSafety+.38*a.fullSignal)
+             /(a.td*(1+.55*dLocal)) : 0;
+ if(rnd()<pF){a.s=4;a.workStart=T;a.tripStarted=T;
+  a.nextForage=T+Math.max(160,FOOD_POLICY.forageRefractory*(.32+.70*(1-need)));
+  forageChoices++;return}
+ if(rnd()<pD){a.s=1;return}
+ if(dF[here]>=0&&a.scarcity>.70)smartSuppressedDig++;
+ if(fillOn&&rnd()<.015*(.5+resourceSafety)){a.s=7;return}
+ a.s=0;a.t=60+rnd()*195|0;
+}
+function smartQueenFoodSense(){
+ // Ants supply social evidence; a queen can also sense the chamber pantry.
+ let n=0,s=0;
+ for(const j of nbr(qi)){
+  const a=occA[j];if(!a||a===queenA||a.en||a.dead||a.s===5)continue;
+  s+=(a.forecast*.55+(1-a.scarcity)*.45)*(.35+.65*a.confidence);n++;
+ }
+ if(n)queenSignal+=.09*(s/n-queenSignal);
+ if(grid[qi]===4||grid[qi]===2){
+  const current=food;
+  if(queenSeenAt>=0&&T-queenSeenAt>=200){
+   const change=(current-queenSeenFood)*1000/(T-queenSeenAt);
+   smartSupplyTrend+=.13*(Math.max(-1,Math.min(1,change/24))-smartSupplyTrend);
+  }
+  if(queenSeenAt<0||T-queenSeenAt>=200){queenSeenFood=current;queenSeenAt=T}
+  const pantry=clamp01(current/(current+90));
+  queenSignal+=.095*(clamp01(.68*pantry+.32*(.5+.5*smartSupplyTrend))-queenSignal);
+ }
+}
+const foodCap=()=>15+storage.length*4;
+function addOpen(i,t){grid[i]=t;congestion[i]=0;bornT[i]=T;openList.push(i);if(i<W)ent.push(i);if(t===2){storage.push(i);storage.sort((a,b)=>b-a)}if(t===3||t===4)broodCells.push(i);if(t===4)room.push(i);dirty=1}
+function nOpen(i){const x=i%W;return(x>0&&grid[i-1]?1:0)+(x<W-1&&grid[i+1]?1:0)+(i>=W&&grid[i-W]?1:0)+(i<N-W&&grid[i+W]?1:0)}
+function nPlan(i){const x=i%W;return(x>0&&planMask[i-1])||(x<W-1&&planMask[i+1])||(i>=W&&planMask[i-W])||(i<N-W&&planMask[i+W])}
+function isTip(i){return i>=2*W&&grid[i]>=1&&grid[i]<=3&&i!==qi&&!broodAt[i]&&nOpen(i)===1&&!nPlan(i)&&(!demandStorageOn||grid[i]!==2||food<=foodCap()-4)}
+function removeOpen(i){const t=grid[i];grid[i]=0;let k=openList.indexOf(i);if(k>=0){openList[k]=openList[openList.length-1];openList.pop()}
+ if(t===2){k=storage.indexOf(i);if(k>=0)storage.splice(k,1)}if(t===3){k=broodCells.indexOf(i);if(k>=0)broodCells.splice(k,1)}filled++;dirty=1}
+function dig(i){const t=planType[i];planMask[i]=0;reliefMask[i]=0;pending--;pendT[t]--;addOpen(i,t)}
+function newAnt(x,y){return{x,y,p:-1,s:0,t:30,c:0,g:-1,age:0,life:7000+rnd()*5000|0,dead:0,hp:3,sol:0,e:0,th:3+rnd()*8,tf:.6+rnd()*.8,td:.6+rnd()*.8,w:0,id:++idc,want:-1,wt:-9,yl:-9,md:0,mt:-999,ct:-999,psNext:0,fs:.40,fn:.22,fi:.05,traffic:.0,forecast:.35,lastStore:-1,foragerPeers:0,nextForage:0,workStart:0,fullSignal:.25,stockTrend:0,stockSeen:-1,stockSeenAt:-1,confidence:.12,tripSuccess:.55,tripStarted:-1,tripYield:0,stuckTrips:0,scarcity:.5}}
+function reset(){
+ grid=new Uint8Array(N);planMask=new Uint8Array(N);planType=new Uint8Array(N);broodAt=new Uint8Array(N);
+ foes=[];dEn.fill(-1);threat=0;raidT=20000+rnd()*10000|0;doorAlarm=0;queenHp=80;queenDead=0;entered=0;raids=0;repelled=0;lostW=0;lostS=0;lostB=0;lostF=0;enRet=0;roleSwaps=0;merges=0;qMoves=0;qMoving=0;lastMove=0;passes=0;spoil=0;dD.fill(-1);occ.fill(0);occA.fill(null);swaps=0;jam.fill(0);congestion.fill(0);jamMax=0;hot=-1;widens=0;blockEv=0;localDetours=0;localBacktracks=0;localFlowMoves=0;localBlockEvents=0;trainMoves=0;chainRescues=0;yieldedMoves=0;reliefDoors=0;reliefAttempts=0;
+ vacancyRescues=0;vacancyMoved=0;vacancyFails=0;trafficDeferrals=0;returnDiversions=0;
+ stalledForagers=0;blockedByAnt=0;blockedWithoutRoute=0;blockedByMoveRule=0;
+ digDemotions=0;fillDemotions=0;frontierBlocked=0;spaceRepositions=0;spaceSettles=0;spaceDoorClears=0;storageRecycles=0;forageChoices=0;foodObservations=0;contactsShared=0;queenSignal=.35;smartSuccess=0;smartFailures=0;smartSuppressedDig=0;smartSupplyTrend=0;queenSeenFood=-1;queenSeenAt=-1;physicalNeedEMA=.008;physicalNeedBatch=0;storageGoal=FOOD_POLICY.storageMin;reliefLast.fill(0);reliefMask.fill(0);layRate=1;inAcc=0;ir=0;links=0;heat.fill(0);bornT.fill(0);dB.fill(-1);popAvg=12;fillOn=0;filled=0;ants=[];brood=[];openList=[];storage=[];broodCells=[];room=[];ent=[];pending=0;pendT=[0,0,0,0,0,0];T=0;food=6;soilOut=0;dirty=1;lastB=-99;layT=10;cnt={dig:0,for:0};
+ S=makeSurface();
+ for(let y=0;y<=8;y++){addOpen(y*W+149,1);addOpen(y*W+150,1);addOpen(y*W+151,1)}
+ for(let dy=-5;dy<=5;dy++)for(let dx=-10;dx<=10;dx++)if(dx*dx/100+dy*dy/25<=1){const j=(13+dy)*W+150+dx;if(!grid[j])addOpen(j,4)}
+ qi=13*W+150;queenA={s:9,id:-1,x:150,y:13,w:0,want:-1,wt:-9,yl:-9,p:-1};put(queenA,qi);
+ for(let k=0;k<12;k++){const j=room[rnd()*room.length|0];spawn(j%W,(j/W)|0)}
+}
+function bfs(d,src){d.fill(-1);let h=0,t=0;for(const s of src){d[s]=0;qu[t++]=s}
+ while(h<t){const c=qu[h++],x=c%W,v=d[c]+1;
+  if(x>0&&grid[c-1]&&d[c-1]<0){d[c-1]=v;qu[t++]=c-1}
+  if(x<W-1&&grid[c+1]&&d[c+1]<0){d[c+1]=v;qu[t++]=c+1}
+  if(c>=W&&grid[c-W]&&d[c-W]<0){d[c-W]=v;qu[t++]=c-W}
+  if(c<N-W&&grid[c+W]&&d[c+W]<0){d[c+W]=v;qu[t++]=c+W}}}
+function rebuild(){dirty=0;lastB=T;bfs(dE,ent);
+ if(fillOn){const tp=[];for(const i of openList)if(T-bornT[i]>6000&&heat[i]<8&&isTip(i))tp.push(i);if(tp.length)bfs(dB,tp);else dB.fill(-1)}else dB.fill(-1);
+ const f=[];if(pending>0)for(const i of openList){const x=i%W;if((x>0&&planMask[i-1])||(x<W-1&&planMask[i+1])||(i>=W&&planMask[i-W])||(i<N-W&&planMask[i+W]))f.push(i)}
+ if(f.length){fCount=f.length;const fr2=f.filter(i=>!occ[i]);
+  if(flowFixOn&&fr2.length===0){frontierBlocked++;}else{f.length=0;for(const i of fr2)f.push(i)}}
+ if(f.length)bfs(dF,f);else dF.fill(-1);
+ bfs(dS,storage.length>=8&&pendT[2]===0?storage:room);{const sr=ent.slice();for(const i of broodCells)sr.push(i);for(const i of storage)sr.push(i);for(const i of room)sr.push(i);bfs(dD,sr)}}
+function occN(i){const x=i%W;return(x>0&&occ[i-1]?1:0)+(x<W-1&&occ[i+1]?1:0)+(i>=W&&occ[i-W]?1:0)+(i<N-W&&occ[i+W]?1:0)}
+function clr(i){occ[i]=0;occA[i]=null}
+function put(a,j){occ[j]=1;occA[j]=a}
+const pr=a=>a.s===6?4:a.s===3?3:a.s===4||a.s===7?2:a.s===1?1:0;
+function comps(){const out=[];cseen.fill(0);
+ for(const s0 of openList){const t=grid[s0];if(t<2||t>4||cseen[s0])continue;const cells=[s0];cseen[s0]=1;
+  for(let h=0;h<cells.length;h++){const c=cells[h],x=c%W;for(const n of[x>0?c-1:-1,x<W-1?c+1:-1,c-W,c+W]){if(n<0||n>=N||cseen[n]||grid[n]!==t)continue;cseen[n]=1;cells.push(n)}}
+  let sy=0,sd=0,inter=0,adj=0,br=0,q=false,pl=false,mb=0;
+  for(const c of cells){sy+=(c/W)|0;sd+=Math.max(0,dE[c]);const x=c%W;let o=0,tn=0;for(const n of[x>0?c-1:-1,x<W-1?c+1:-1,c-W,c+W])if(n>=0&&n<N&&grid[n]){o++;if(grid[n]===1)tn=1}if(o===4)inter++;if(tn)adj++;if(broodAt[c])br++;if(c===qi)q=true;if(bornT[c]>mb)mb=bornT[c];if(!pl&&nPlan(c))pl=true}
+  out.push({t,cells,size:cells.length,y:sy/cells.length,d:sd/cells.length,inter,adj,br,q,pl,mb})}
+ return out}
+function thickR(cells){let m=0;for(const i of cells){const x=i%W,y=(i/W)|0;let r=0;
+ for(;r<4;r++){let ok=true;const h=r+1;for(let dy=-h;dy<=h&&ok;dy++)for(let dx=-h;dx<=h;dx++){const X=x+dx,Y=y+dy;if(X<0||X>=W||Y<0||Y>=H||!grid[Y*W+X]){ok=false;break}}if(!ok)break}
+ if(r>m)m=r;if(m>=3)break}return m}
+function nearT(cells){let n=0;for(const i of cells){const x=i%W,y=(i/W)|0;let f=false;for(let dy=-2;dy<=2&&!f;dy++)for(let dx=-2;dx<=2;dx++){const X=x+dx,Y=y+dy;if(X>=0&&X<W&&Y>=0&&Y<H&&grid[Y*W+X]===1){f=true;break}}if(f)n++}return n}
+function relocBrood(c,ex){const inC=new Set(c.cells),bs=brood.filter(b=>inC.has(b.i));if(!bs.length)return true;
+ const free=broodCells.filter(i=>!ex.has(i)&&!broodAt[i]&&i!==qi);if(free.length<bs.length)return false;
+ for(const b of bs){const k=rnd()*free.length|0,j=free[k];free[k]=free[free.length-1];free.pop();broodAt[b.i]=0;b.i=j;broodAt[j]=1}return true}
+function setType(cs,t){
+ if(demandStorageOn&&t!==2){let lost=0;for(const i of cs)if(grid[i]===2)lost++;
+  if(lost&&food>15+4*(storage.length-lost))return false;}
+ for(const i of cs)grid[i]=t;storage.length=0;broodCells.length=0;room.length=0;
+ for(const i of openList){const g=grid[i];if(g===2)storage.push(i);if(g===3||g===4)broodCells.push(i);if(g===4)room.push(i)}storage.sort((a,b)=>b-a);dirty=1;return true}
+function maintain(){const cs=comps(),pop=ants.length;
+ {const tm=[];for(const c of cs){if(c.t===4||c.q||c.pl||T-c.mb<2500||c.size>200)continue;const ar=c.adj/c.size,th=thickR(c.cells),nr=nearT(c.cells)/c.size;
+   if(c.size<=8||th<=1||(nr>=.45&&c.size<=200)||(th<=2&&nr>=.3)||(ar>=.35&&c.size<=200))tm.push(c)}
+  if(tm.length){const ex=new Set();for(const c of tm)for(const i of c.cells)ex.add(i);const all=[];let n=0;
+   for(const c of tm){if(n>=3)break;if(c.br&&!relocBrood(c,ex))continue;for(const i of c.cells)all.push(i);n++}
+   if(n){setType(all,1);merges+=n;return}}}
+ const st=cs.filter(c=>c.t===2),bs=cs.filter(c=>c.t===3&&!c.br);let sd=null,bd=null;
+ for(const c of st)if(!sd||c.y>sd.y)sd=c;for(const c of bs)if(!bd||c.y<bd.y)bd=c;
+ // Recycle an unused surplus storage *room* rather than deleting its physical stock.
+ // This is a slow facility-management rule; individual foraging choices remain local.
+ if(demandStorageOn&&T%1500===0&&storage.length>storageGoal*1.4&&st.length>1){
+  const available=storage.length-storageGoal;
+  const opts=st.filter(c=>c.size<=available&&T-c.mb>4000&&
+   food<(15+4*(storage.length-c.size))*.85).sort((a,b)=>b.size-a.size);
+  if(opts.length){setType(opts[0].cells,3);storageRecycles++;roleSwaps++;return}
+ }
+
+ if(sd&&bd&&sd.y-bd.y>25&&sd.size>=bd.size*.5&&sd.size<=bd.size*2){setType(sd.cells,3);setType(bd.cells,2);roleSwaps++;return}
+ const fb=broodCells.length-brood.length,needB=20+pop*.9,needS=demandStorageOn?storageGoal:6+pop*.3;
+ if(fb<needB*.6&&storage.length>needS*1.6&&st.length){setType(st.reduce((a,b)=>b.size>a.size?b:a).cells,3);roleSwaps++;return}
+ if(storage.length<needS*.6&&fb>needB*1.8&&bs.length){setType(bs.reduce((a,b)=>b.size>a.size?b:a).cells,2);roleSwaps++;return}
+ if(T%3000===0&&!qMoving&&T-lastMove>20000){const cur=cs.find(c=>c.q),sc=c=>.6*c.y+.25*c.d+.1*Math.min(c.size,80);
+  const cand=cs.filter(c=>c.t===3&&c.size>=18).reduce((a,b)=>!a||sc(b)>sc(a)?b:a,null);
+  if(cur&&cand&&sc(cand)>sc(cur)*1.2&&rnd()<.6){const tg=cand.cells[cand.cells.length>>1];setType(cur.cells,3);setType(cand.cells,4);bfs(dQ,[tg]);qMoving=1;lastMove=T;qMoves++}}}
+function queenStep(){const i=qi,cd=dQ[i];if(cd<=0){qMoving=0;return}
+ let best=-1,bd=cd;for(let k=0;k<4;k++){const x=queenA.x+D4[k][0],y=queenA.y+D4[k][1];if(x<0||y<0||x>=W||y>=H)continue;const j=y*W+x;if(grid[j]&&dQ[j]>=0&&dQ[j]<bd){bd=dQ[j];best=j}}
+ if(best<0){qMoving=0;return}
+ const o=occA[best];if(o&&o!==queenA){o.x=queenA.x;o.y=queenA.y;occA[i]=o;occ[i]=1}else clr(i);
+ queenA.x=best%W;queenA.y=(best/W)|0;put(queenA,best);qi=best}
+function nbr(i){const x=i%W,r=[];if(x>0)r.push(i-1);if(x<W-1)r.push(i+1);if(i>=W)r.push(i-W);if(i<N-W)r.push(i+W);return r}
+function stepField(f,d){const i=f.y*W+f.x,cd=d[i];if(cd<0)return false;let n=0,best=cd;
+ for(const j of nbr(i)){if(!grid[j]||d[j]<0||d[j]>=cd||occ[j])continue;if(d[j]<best){best=d[j];n=0;sc4[n++]=j}else if(d[j]===best)sc4[n++]=j}
+ if(!n)return false;const j=sc4[rnd()*n|0];clr(i);put(f,j);f.x=j%W;f.y=(j/W)|0;return true}
+function foesStep(){if(!foes.length)return;foes=foes.filter(f=>!f.dead);if(!foes.length)return;
+ if(T%4===0)bfs(dEn,foes.map(f=>f.y*W+f.x));
+ for(let k=foes.length-1;k>=0;k--){const f=foes[k];if(f.dead)continue;f.t++;const i=f.y*W+f.x;let tg=null;
+  for(const n of nbr(i)){const o=occA[n];if(o&&!o.en&&!o.dead){tg=o;break}}
+  if(tg){if(rnd()<.5){if(tg===queenA){queenHp-=f.atk;if(queenHp<=0&&!queenDead){queenDead=1}}else{tg.hp-=f.atk;if(tg.hp<=0){tg.dead=1;clr(tg.y*W+tg.x);if(tg.sol)lostS++;else lostW++}}}}
+  else{for(const n of[i,...nbr(i)])if(broodAt[n]&&rnd()<.08){broodAt[n]=0;const bi=brood.findIndex(b=>b.i===n);if(bi>=0)brood.splice(bi,1);f.loot++;lostB++;break}}
+  if(T%2===0&&!tg){const ret=f.hp<f.max*.35||f.loot>=3||f.t>3000;
+   if(ret){if(dE[i]>=0&&dE[i]<=1){clr(i);f.dead=1;enRet++;continue}if(!stepField(f,dE))wander(f)}
+   else{if(dBr[i]!==0&&!stepField(f,dBr))wander(f)}}}}
+function launchRaid(){const S_=S,n=Math.max(3,Math.min(40,Math.round(ants.length*.014*(.6+rnd()*.8))+2)),x0=15+rnd()*270;raids++;threat=Math.min(1,threat+.25);
+ const big=raids%4===0?2:1,ehp=6+Math.min(6,raids*.4);for(let k=0;k<n*big;k++)S_.raiders.push({x:Math.max(2,Math.min(298,x0+(rnd()-.5)*30)),ex:-1,t:0,hp:ehp,y:rnd()*10})}
+function place(a,j){if(!occ[j]){put(a,j);a.x=j%W;a.y=(j/W)|0;return true}
+ const c=[],x0=j%W,y0=(j/W)|0;for(let r=1;r<=6&&!c.length;r++)for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){if(Math.max(Math.abs(dx),Math.abs(dy))!==r)continue;const X=x0+dx,Y=y0+dy;if(X<0||X>=W||Y<0||Y>=H)continue;const n=Y*W+X;if(grid[n]&&!occ[n])c.push(n)}
+ if(!c.length)return false;const n=c[rnd()*c.length|0];put(a,n);a.x=n%W;a.y=(n/W)|0;return true}
+function spawn(x,y,sol){const a=newAnt(x,y);if(sol){a.sol=1;a.hp=8;a.life=a.life*1.3|0}if(!place(a,y*W+x))return false;ants.push(a);return true}
+// Movement metadata is private to each ant; the simulation arbitrates cell ownership only.
+function moved(a,from,to){a.p=from;a.md=to-from;a.mt=T;a.w=0;if(flowFixOn&&a.traffic!==undefined)a.traffic*=.91}
+function mv(a,j){const i=a.y*W+a.x;clr(i);put(a,j);a.x=j%W;a.y=(j/W)|0;heat[j]++;moved(a,i,j)}
+function bump(c){blockEv++;if(grid[c]!==1)return;if(++jam[c]>jamMax){jamMax=jam[c];hot=c}}
+function traceCongestion(i,j){
+ localBlockEvents++;
+ congestion[i]=Math.min(255,congestion[i]+8);
+ congestion[j]=Math.min(255,congestion[j]+3)
+}
+function flowScore(a,j,step){ // Local alignment, not global one-way routing.
+ let score=0;
+ for(const n of nbr(j)){
+  const o=occA[n];
+  if(!o||o===a||o.en||o.dead||T-o.mt>5)continue;
+  if(o.md===step)score+=.28;
+  else if(o.md===-step)score-=.38;
+ }
+ return Math.max(-.8,Math.min(.6,score))
+}
+// Soft personal space: never forbids a legal cell, and is weaker for cargo carriers.
+// Neighbors at one cell (including diagonals) contribute a repulsive potential.
+// Moving in the same direction reduces the penalty, preserving queues and following.
+function personalPressure(a,j,step=0){
+ const x=j%W,y=j/W|0;
+ let v=0;
+ for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+  if(!dx&&!dy)continue;
+  const xx=x+dx,yy=y+dy;if(xx<0||xx>=W||yy<0||yy>=H)continue;
+  const o=occA[yy*W+xx];if(!o||o===a||o.dead)continue;
+  let w=dx&&dy?.42:1;
+  if(step&&o.mt>=T-5){if(o.md===step)w*=.32;else if(o.md===-step)w*=1.28}
+  v+=w;
+ }
+ return v
+}
+// Exit cells and their immediate neighbors should be kept free by resting ants.
+// The bias is local, not a globally imposed no-entry zone.
+function exitPressure(j){
+ if(grid[j]<2)return 0;
+ if(doorway(j))return 2;
+ for(const n of nbr(j))if(grid[n]>=2&&doorway(n))return .75;
+ return 0
+}
+function restSpaceScore(a,j){
+ return -0.52*personalPressure(a,j)-1.15*exitPressure(j)-.012*congestion[j]
+}
+// Find a *better* nearby resting place; avoid aimless random walks.
+// Urgent contact requests can move even when the score does not improve.
+function restSpace(a,urgent=false){
+ if(!personalSpaceOn)return false;
+ const i=a.y*W+a.x;
+ if(grid[i]<2||(!urgent&&T<a.psNext))return false;
+ const here=restSpaceScore(a,i);
+ let best=-1,bs=-1e9;
+ for(const j of nbr(i)){
+  if(grid[j]<2||occ[j])continue;
+  const val=restSpaceScore(a,j)-here;
+  // Weak inertia prevents a neighbor-to-neighbor oscillation.
+  const adjusted=val-(j===a.p?.28:0);
+  if(adjusted>bs){bs=adjusted;best=j}
+ }
+ const threshold=urgent?-.15:.32;
+ if(best<0||bs<=threshold){spaceSettles++;a.psNext=T+7+(a.id%11);return false}
+ const wasDoor=exitPressure(i)>=1;
+ mv(a,best);a.psNext=T+10+(a.id%13);spaceRepositions++;
+ if(wasDoor&&exitPressure(best)<1)spaceDoorClears++;
+ return true
+}
+function localScore(a,i,j){
+ const step=j-i;
+ const straight=a.md===step&&T-a.mt<10?.42:0;
+ const reverse=a.p===j?-.6:0;
+ let score=straight+reverse-.27*occN(j)-.022*Math.min(congestion[j],130)+flowScore(a,j,step);
+ if(personalSpaceOn){
+  const strength=a.s===0?.24:a.s===3||a.s===6?.05:.115;
+  score-=strength*personalPressure(a,j,step);
+  if(a.s===0)score-=.15*exitPressure(j)
+ }
+ return score
+}
+function wander(a){if(a.mt===T)return;let n=0;const i=a.y*W+a.x;
+ for(let k=0;k<4;k++){const x=a.x+D4[k][0],y=a.y+D4[k][1];if(x<0||y<0||x>=W||y>=H)continue;const j=y*W+x;if(grid[j]&&j!==a.p&&!occ[j]&&!(a.s===0&&grid[j]===1&&grid[i]!==1))sc4[n++]=j}
+ if(!n){if(a.p>=0&&grid[a.p]&&!occ[a.p])sc4[n++]=a.p;else return}
+ if(a.s===0&&personalSpaceOn&&grid[i]>=2){if(restSpace(a,true))return;return}
+ if(a.s===0&&doorway(i)){
+  const preferred=[];for(let k=0;k<n;k++)if(grid[sc4[k]]>=2&&!doorway(sc4[k]))preferred.push(sc4[k]);
+  if(preferred.length)return mv(a,preferred[rnd()*preferred.length|0]);
+ }
+ if(personalSpaceOn&&a.s!==0&&!a.en&&n>1){
+  let best=sc4[0],val=-1e9;
+  for(let k=0;k<n;k++){
+   const j=sc4[k],v=localScore(a,i,j)+rnd()*.12;
+   if(v>val){val=v;best=j}
+  }
+  return mv(a,best)
+ }
+ mv(a,sc4[rnd()*n|0])}
+function escapeMove(a,d,bl){
+ const i=a.y*W+a.x,cd=d[i];let best=-1,bs=-1e9,delta=0;
+ for(const j of nbr(i)){
+  if(!grid[j]||occ[j]||j===bl||d[j]<0||d[j]>cd+1)continue;
+  const diff=d[j]-cd,score=-2*diff+localScore(a,i,j)+rnd()*.1;
+  if(score>bs){bs=score;best=j;delta=diff}
+ }
+ if(best<0)return false;
+ if(delta>0||best===a.p)localBacktracks++;else localDetours++;
+ mv(a,best);return true
+}
+function swapAnts(a,o,i,j){
+ const ox=o.x,oy=o.y;o.x=a.x;o.y=a.y;a.x=ox;a.y=oy;
+ occA[i]=o;occA[j]=a;moved(a,i,j);moved(o,j,i)
+}
+function descend(a,d){if(a.mt===T)return;const i=a.y*W+a.x,cd=d[i];
+ if(cd<0){if(flowFixOn)blockedWithoutRoute++;return wander(a)}
+ let n=0,best=cd,bl=-1;
+ for(let k=0;k<4;k++){const x=a.x+D4[k][0],y=a.y+D4[k][1];if(x<0||y<0||x>=W||y>=H)continue;const j=y*W+x;if(!grid[j]||d[j]<0||d[j]>=cd)continue;
+  if(occ[j]){bl=j;continue}
+  if(d[j]<best){best=d[j];n=0;sc4[n++]=j}else if(d[j]===best)sc4[n++]=j}
+ if(n){let bj=sc4[0];if(n>1){const hx=a.p>=0?a.x-(a.p%W):0,hy=a.p>=0?a.y-((a.p/W)|0):0;let bs=-1e9;
+   for(let k=0;k<n;k++){const j=sc4[k],dx=j%W-a.x,dy=(j/W|0)-a.y;
+    const sc=localScore(a,i,j)+(dx*-hy+dy*hx)*.22+rnd()*.3;
+    if(sc>bs){bs=sc;bj=j}}}
+  if(flowScore(a,bj,bj-i)>0)localFlowMoves++;
+  return mv(a,bj)}
+ if(bl<0){if(flowFixOn)blockedByMoveRule++;return wander(a)}
+ const o=occA[bl];bump(i);bump(bl);traceCongestion(i,bl);a.w++;a.want=bl;a.wt=T;
+ if(flowFixOn){blockedByAnt++;a.traffic=Math.min(1,(a.traffic||0)+.045)}
+ if(a.w>=4&&a.mt!==T&&T-(a.ct||-999)>8){a.ct=T;if(pushTrain(a,d,bl))return;
+  // At sustained stalls, locate a real free cell reachable by local nudges.
+  // None of the occupants is moved twice within a tick.
+  if(flowFixOn&&a.w>=8&&findVacancyAndShift(a,bl))return}
+ if(a.w>2&&rnd()<.5){let m=0;for(let k=0;k<4;k++){const x=a.x+D4[k][0],y=a.y+D4[k][1];if(x<0||y<0||x>=W||y>=H)continue;const j=y*W+x;if(grid[j]&&!occ[j]&&j!==bl&&j!==a.p&&d[j]>=0&&d[j]===cd)sc4[m++]=j}
+  if(m){let bj=sc4[0],bs=-1e9;for(let k=0;k<m;k++){const sc=localScore(a,i,sc4[k])+rnd()*.1;if(sc>bs){bs=sc;bj=sc4[k]}}
+   localDetours++;return mv(a,bj)}}
+ if(o&&o.s===0)o.yl=T;
+ if(o&&o.s===0&&(nOpen(i)>=3||nOpen(bl)>=3)){swapAnts(a,o,i,bl);passes++;return}
+ const head=o&&o.want===i&&T-o.wt<=2;
+ const free=()=>{let m=0;for(const j of nbr(i))if(grid[j]&&!occ[j]&&j!==bl)sc4[m++]=j;return m};
+ if(head&&(nOpen(i)>=3||nOpen(bl)>=3)){swapAnts(a,o,i,bl);passes++;return}
+ if(head){if(pr(a)<pr(o)||(pr(a)===pr(o)&&a.id<o.id)){const m=free();if(m){let bj=sc4[0],bs=-1e9;for(let k=0;k<m;k++){const j=sc4[k],sc=localScore(a,i,j)+(j===a.p?.8:0)+rnd()*.1;if(sc>bs){bs=sc;bj=j}}mv(a,bj);return}}
+  if(a.w>6){swapAnts(a,o,i,bl);swaps++;for(let k=0;k<12;k++)bump(i)}return}
+ if(a.w>10+(rnd()*14|0)){if(!escapeMove(a,d,bl))a.w=0}
+}
+function doorway(i){return grid[i]>=2&&nbr(i).some(j=>grid[j]===1)}
+// Physically move a short queue of idle ants into an empty chamber cell.
+// A contact request can propagate, but each occupant moves <=1 cell.
+function shiftIdleQueue(o){
+ const i=o.y*W+o.x;
+ if(grid[i]<2||o.mt===T)return false;
+ const queue=[o],parent=new Map([[o,null]]),target=new Map();
+ let last=null,empty=-1;
+ for(let k=0;k<queue.length&&k<32;k++){
+  const a=queue[k],at=a.y*W+a.x;
+  const around=nbr(at).filter(j=>grid[j]>=2&&(!doorway(j)||doorway(at)))
+   .sort((u,v)=> (doorway(u)?2:0)-(doorway(v)?2:0)+.2*(occN(u)-occN(v)));
+  for(const j of around){
+   if(!occ[j]){last=a;empty=j;break}
+   const b=occA[j];if(!b||b.en||b.dead||b.s!==0||b.mt===T||parent.has(b))continue;
+   parent.set(b,a);queue.push(b);
+  }
+  if(last)break;
+ }
+ if(!last)return false;
+ for(let a=last;a;){const p=parent.get(a),here=a.y*W+a.x;mv(a,empty);empty=here;a=p;trainMoves++}
+ yieldedMoves++;return true
+}
+function goalField(a){
+ if(a.s===1)return dF;
+ if(a.s===3)return dD;
+ if(a.s===4)return dE;
+ if(a.s===6)return dS;
+ if(a.s===7)return dB;
+ if(a.s===10)return dEn;
+ if(a.s===0&&grid[a.y*W+a.x]===1)return dBr;
+ return null
+}
+// A queued ant may nudge the ant in front, which may in turn nudge another.
+// No random sequential-update order can block a train that has a free cell.
+function pushTrain(a,d,bl){
+ if(trainBudget--<=0)return false;
+ const moves=[{a,to:bl}],visited=new Set([a]);
+ let to=bl;
+ for(let depth=0;depth<48;depth++){
+  const o=occA[to];
+  if(!o){
+   for(let k=moves.length-1;k>=0;k--){const r=moves[k];mv(r.a,r.to);trainMoves++}
+   chainRescues++;return true;
+  }
+  if(o===queenA||o.en||o.dead||o.mt===T||visited.has(o))return false;
+  if(o.s===0&&grid[to]>=2){
+   if(!shiftIdleQueue(o))return false;
+   for(let k=moves.length-1;k>=0;k--){const r=moves[k];mv(r.a,r.to);trainMoves++}
+   chainRescues++;return true;
+  }
+  const field=goalField(o),cur=to;
+  if(!field||field[cur]<=0)return false;
+  const choices=nbr(cur).filter(j=>grid[j]&&field[j]>=0&&field[j]<field[cur]
+   &&occA[j]!==queenA&&!occA[j]?.en&&!visited.has(occA[j]));
+  if(!choices.length)return false;
+  choices.sort((u,v)=>(occ[u]||0)-(occ[v]||0)+.01*(congestion[u]-congestion[v]));
+  const next=choices[0];visited.add(o);moves.push({a:o,to:next});to=next;
+ }
+ return false
+}
+// Find a vacancy within a short local queue and pull it towards a blocked worker.
+// Unlike greedy pushTrain, a blind alley does not make the entire attempt fail.
+// Local physics still forbids overlapping occupants, teleportation and multi-cell steps.
+function findVacancyAndShift(a,blocked){
+ if(vacancyBudget--<=0)return false;
+ if(!occ[blocked]||a.mt===T)return false;
+ const mark=++vacStamp,queue=[blocked],depth=[0];
+ vacSeen[blocked]=mark;vacParent[blocked]=-1;
+ let empty=-1,head=0;
+ while(head<queue.length&&head<95){
+  const u=queue[head],h=depth[head++];
+  if(h>=13)continue;
+  const occupant=occA[u];
+  if(!occupant||occupant===queenA||occupant.en||occupant.dead||occupant.mt===T||occupant.s===2||occupant.s===8)continue;
+  // Prefer continuing toward a goal; when blocked, lateral and small backsteps
+  // are allowed. Resting ants prefer leaving narrow routes and doorways.
+  const field=goalField(occupant),old=field?field[u]:-1;
+  const c=nbr(u).filter(j=>grid[j]&&j!==a.y*W+a.x&&vacSeen[j]!==mark)
+   .filter(j=>{
+    const b=occA[j];if(b&&(b===queenA||b.en||b.dead||b.mt===T||b.s===2||b.s===8))return false;
+    if(field&&old>=0&&field[j]>=0&&field[j]>old+1)return false;
+    return true
+   });
+  c.sort((x,y)=>{
+   const v=j=>{
+    const f=field&&field[j]>=0&&old>=0?field[j]-old:0;
+    const quiet=occupant.s===0?(doorway(j)?2:0)+(grid[j]===1?1:0):0;
+    return (occ[j]?2:0)+f*1.3+quiet+congestion[j]*.02;
+   };
+   return v(x)-v(y)
+  });
+  for(const j of c){if(vacSeen[j]===mark)continue;
+   vacSeen[j]=mark;vacParent[j]=u;
+   if(!occ[j]){empty=j;break}
+   if(queue.length<95){queue.push(j);depth.push(h+1)}
+  }
+  if(empty>=0)break
+ }
+ if(empty<0){vacancyFails++;return false}
+ // Resolve from the empty cell backwards; this is an atomic vacancy chain.
+ let cell=empty,m=0;
+ while(cell!==blocked){const previous=vacParent[cell],o=occA[previous];
+  if(!o||occ[cell]||o.mt===T)throw Error('vacancy chain invariant');
+  mv(o,cell);cell=previous;m++;}
+ if(occ[blocked])throw Error('vacancy not propagated');
+ mv(a,blocked);vacancyRescues++;vacancyMoved+=m+1;
+ return true
+}
+function planReliefDoor(){
+ const components=comps();
+ for(const c of components){
+  if(c.size<25||c.size>280||c.cells.some(i=>reliefLast[i]&&T-reliefLast[i]<4000))continue;
+  const residents=c.cells.map(i=>occA[i]).filter(a=>a&&!a.en&&a!==queenA&&!a.dead);
+  if(residents.length<c.size*.53)continue;
+  const stalled=residents.filter(a=>a.s!==0&&a.s!==2&&T-a.mt>=100).length;
+  const active=residents.filter(a=>a.s===1||a.s===3||a.s===4||a.s===6||a.s===7).length;
+  const overloaded=residents.length>=c.size*.67&&active>=Math.max(5,residents.length*.15);
+  if(!overloaded&&stalled<Math.max(6,residents.length*.09))continue;
+  const ports=c.cells.filter(i=>nbr(i).some(j=>grid[j]===1));
+  if(!ports.length)continue;
+  const portSet=new Set(ports),seen=new Set(),clusters=[];
+  for(const p of ports){if(seen.has(p))continue;const group=[p];seen.add(p);
+   for(let z=0;z<group.length;z++)for(const n of nbr(group[z]))if(portSet.has(n)&&!seen.has(n)){seen.add(n);group.push(n)}
+   clusters.push(group)}
+  if(clusters.length>1)continue;
+  const px=ports[0]%W,py=ports[0]/W|0;
+  const far=j=>Math.abs(j%W-px)+Math.abs((j/W|0)-py)>=6;
+  const candidates=[];
+  // Local search over soil (not through an existing room) to reach a tunnel.
+  // Parent pointers are also used to reconstruct the actual excavation plan.
+  reliefParent.fill(-2);const frontier=[],depth=[];
+  for(const i of c.cells){if(!far(i))continue;
+   for(const n of nbr(i))if(!grid[n]&&!planMask[n]&&reliefParent[n]===-2&&n>=2*W&&n<N-2*W&&n%W>=2&&n%W<W-2){
+    reliefParent[n]=-1;frontier.push(n);depth.push(1)
+   }
+  }
+  let best=-1,bestVal=1e9;
+  for(let k=0;k<frontier.length&&k<5500;k++){
+   const i=frontier[k],d=depth[k];if(d>12)continue;
+   for(const j of nbr(i)){
+    if(grid[j]===1&&dE[j]>=0&&far(j)){
+     const currentDist=Math.max(0,dE[ports[0]]);
+     const value=d+.045*congestion[j]+.2*Math.max(-12,dE[j]-currentDist)-.04*(Math.abs(j%W-px)+Math.abs((j/W|0)-py));
+     if(value<bestVal){bestVal=value;best=i}
+    }else if(!grid[j]&&!planMask[j]&&reliefParent[j]===-2&&d<12&&j>=2*W&&j<N-2*W&&j%W>=2&&j%W<W-2){
+     reliefParent[j]=i;frontier.push(j);depth.push(d+1)
+    }
+   }
+  }
+  if(best<0)continue;
+  const tunnel=[];for(let j=best;j>=0;j=reliefParent[j])tunnel.push(j);
+  for(const j of tunnel){planMask[j]=1;planType[j]=1;reliefMask[j]=1;pending++;pendT[1]++}
+  for(const j of c.cells)reliefLast[j]=T;
+  reliefDoors++;dirty=1;return true;
+ }
+ return false;
+}
+function widen(){const c=hot;jamMax=0;hot=-1;if(c<0||grid[c]!==1)return false;
+ const cx=c%W,cy=(c/W)|0,hz=(cx>0&&grid[c-1])&&(cx<W-1&&grid[c+1]),vt=(grid[c-W])&&(grid[c+W]);
+ if(!hz&&!vt)return false;
+ const sd=(hz?[[0,1],[0,-1]]:[[1,0],[-1,0]]).sort(()=>rnd()-.5);let side=null;
+ for(const[dx,dy]of sd){let k=1,w=1;while(k<=4){const x=cx+dx*k,y=cy+dy*k,j=y*W+x;if(x<2||x>W-3||y<2||y>H-3)break;if(grid[j]){k++;w++;continue}if(!planMask[j])side=[dx,dy,w];break}
+  if(side)break}
+ if(!side||side[2]>=3&&rnd()<.0)return false;
+ const seg=[c],seen=new Set([c]);let fr=[c];
+ for(let st=0;st<10;st++){const nf=[];for(const u of fr){const x=u%W;for(const n of[x>0?u-1:-1,x<W-1?u+1:-1,u-W,u+W]){if(n<0||n>=N||!grid[n]||seen.has(n)||grid[n]!==1||nOpen(n)>4)continue;seen.add(n);seg.push(n);nf.push(n)}}fr=nf}
+ let k2=0;
+ for(const u of seg){const ux=u%W,uy=(u/W)|0;let w=1;for(let k=1;k<=3;k++){const x=ux+side[0]*k,y=uy+side[1]*k,j=y*W+x;if(x<2||x>W-3||y<2||y>H-3)break;if(grid[j]){w++;continue}if(!planMask[j]&&w<3){planMask[j]=1;planType[j]=1;pending++;pendT[1]++;k2++}break}}
+ if(k2){widens++;dirty=1}return k2>0}
+function desiredFor(){const cap=foodCap(),r=food/cap;let f=r>.92?.02:.12+.5*(1-r);if(food<4)f=.55;return Math.min(Math.ceil(ants.length*f*(S.h()>.02?1:.6)),Math.max(3,Math.ceil(ants.length*.32)))}
+function choose(a){if(a.sol){a.s=0;a.t=100+rnd()*200|0;return}
+ if(autonomousFoodOn&&smartFoodOn){smartChoose(a);return}
+ if(autonomousFoodOn){
+  foodContact(a);
+  const af=Math.min(1,a.age/a.life),canF=S.canForage();
+  // A poor local forecast recruits foragers; sightings of other outbound workers
+  // inhibit recruitment. Personal refractory time avoids repeated departures.
+  const deficit=1-a.forecast;
+  const recruit=clamp01(.075+.23*deficit+.05*a.fi-.035*a.foragerPeers);
+  const pF=canF&&T>=a.nextForage ? clamp01(recruit/(.75+.45*a.tf)) : 0;
+  const here=a.y*W+a.x;
+  const diggingPeers=nbr(here).reduce((v,j)=>{const b=occA[j];return v+(b&&b!==queenA&&!b.en&&b.s>=1&&b.s<=3?1:0)},0);
+  // Dig only in response to a locally perceptible frontier; poor predicted food
+  // balance suppresses construction, and nearby diggers inhibit recruitment.
+  const workSignal=dF[here]>=0 ? .10*clamp01(a.forecast+.15) : 0;
+  const pD=workSignal/(a.td*(1+.8*diggingPeers));
+  if(rnd()<pF){a.s=4;a.workStart=T;a.nextForage=T+FOOD_POLICY.forageRefractory;forageChoices++;return}
+  if(rnd()<pD){a.s=1;return}
+  if(fillOn&&rnd()<.025){a.s=7;return}
+  a.s=0;a.t=70+rnd()*230|0;return;
+ }
+ const pop=ants.length,af=Math.min(1,a.age/a.life),cap=foodCap(),canF=S.canForage();
+ let sF=canF?Math.max(0,Math.min(1,1.3*(1-food/Math.max(1,cap*.7))))+(food<20?.3:0):0;if(sF>1)sF=1;
+ const fMax=Math.max(3,Math.ceil(pop*.32)),sD=pending>0?Math.min(1,pending/60+.25):0,dMax=Math.max(1,Math.min(pending/4,pop*.4,fCount*1.5));
+ const tf=.3*a.tf*(1.5-af),td=.3*a.td*(.6+af);
+ let pF=sF*sF/(sF*sF+tf*tf+1e-9);if(canF&&food<cap*.15)pF=Math.max(pF,.9);
+ const pD=sD*sD/(sD*sD+td*td+1e-9);
+ if(cnt.for<fMax&&rnd()<pF){a.s=4;cnt.for++;return}
+ if(cnt.dig<dMax&&rnd()<pD){a.s=1;cnt.dig++;return}
+ if(fillOn&&cnt.fill<Math.min(10,1+(openList.length-160-popAvg*11)/80)){a.s=7;cnt.fill++;return}
+ a.s=0;a.t=80+rnd()*220|0}
+function stepAnt(a){
+ if(++a.age>a.life||(food<=0&&rnd()<.0001)){a.dead=1;if(a.s!==5)clr(a.y*W+a.x);return}
+ const i=a.y*W+a.x;
+ if(autonomousFoodOn&&(T+a.id)%FOOD_POLICY.samplePeriod===0){if(smartFoodOn)smartFoodContact(a);else foodContact(a)}
+ switch(a.s){
+ case 0:{
+  if(!a.sol){let relief=-1;for(const j of nbr(i))if(reliefMask[j]&&planMask[j]){relief=j;break}
+   if(relief>=0){a.g=relief;a.s=2;a.t=5+rnd()*5|0;break}}
+  if(foes.length&&dEn[i]>=0&&(a.sol||(dEn[i]<=14&&rnd()<.03))){a.s=10;break}
+  if(a.sol&&doorAlarm&&dE[i]>4){descend(a,dE);break}
+  if(a.yl>=T-1)wander(a);
+  else if(grid[i]===1){if(dBr[i]>0)descend(a,dBr);else wander(a)}
+  else if(personalSpaceOn){if(dBr[i]>7&&rnd()<.7)descend(a,dBr);else restSpace(a)}
+  else if(rnd()>=.62&&nOpen(i)>=3&&occN(i)<=2){}
+  else if(dBr[i]>7&&rnd()<.7)descend(a,dBr);
+  else wander(a);
+  a.e+=wk[i];if(a.e>=a.th){a.e=0;a.th=3+rnd()*8;choose(a)}else if(--a.t<=0)choose(a);break}
+ case 1:{if(!pending){a.s=0;a.t=20;break}
+  if(flowFixOn&&dF[i]<0){digDemotions++;a.s=0;a.t=70+rnd()*80|0;break}
+  let tg=-1;
+  for(let k=0;k<4;k++){const x=a.x+D4[k][0],y=a.y+D4[k][1];if(x<0||y<0||x>=W||y>=H)continue;if(planMask[y*W+x]){tg=y*W+x;break}}
+  if(tg>=0){a.g=tg;a.s=2;a.t=5+rnd()*5|0}else descend(a,dF);break}
+ case 2:if(--a.t<=0){if(planMask[a.g]){dig(a.g);a.c=1;a.s=3}else a.s=1}break;
+ case 3:if(dE[i]>=0&&dE[i]<=1){soilOut++;S.mounds[a.x]=(S.mounds[a.x]||0)+1;a.c=0;choose(a)}else if(dD[i]===0&&grid[i]>=2){soilOut++;spoil++;a.c=0;choose(a)}else descend(a,dD);break;
+ case 4:if(autonomousFoodOn&&T-Math.max(a.mt,a.workStart)>600){if(smartFoodOn){a.tripSuccess=.85*a.tripSuccess;a.stuckTrips++;stalledForagers++;smartFailures++;a.traffic=Math.min(1,(a.traffic||0)+.2);a.nextForage=T+240+Math.min(700,a.stuckTrips*150)}else a.nextForage=T+900;a.s=0;a.t=120;break}if(dE[i]>=0&&dE[i]<=1){if(S.send(a)){a.s=5;clr(i)}else{if(autonomousFoodOn&&smartFoodOn){a.tripSuccess*=.9;smartFailures++;a.nextForage=T+180}a.s=0;a.t=60}}else descend(a,dE);break;
+ case 7:if(!fillOn||flowFixOn&&dB[i]<0){if(flowFixOn)fillDemotions++;a.s=0;a.t=20;break}if(dB[i]===0){a.s=8;a.t=8}else descend(a,dB);break;
+ case 8:if(--a.t<=0){if(isTip(i)){let f=-1;for(let k=0;k<4;k++){const x=a.x+D4[k][0],y=a.y+D4[k][1];if(x<0||y<0||x>=W||y>=H)continue;const j=y*W+x;if(grid[j]&&!occ[j]){f=j;break}}if(f<0){a.t=3;break}mv(a,f);removeOpen(i)}a.s=0;a.t=30}break;
+ case 10:{if(!foes.length){a.s=0;a.t=60;break}let f=null;for(const n of nbr(i)){const o=occA[n];if(o&&o.en&&!o.dead){f=o;break}}
+  if(f){if(rnd()<(a.sol?.6:.4)){f.hp-=a.sol?2:.7;if(f.hp<=0){f.dead=1;clr(f.y*W+f.x);repelled++}}}
+  else if(dEn[i]>=0)descend(a,dEn);else wander(a);
+  if(!a.sol&&rnd()<.002){a.s=0;a.t=60}break}
+ case 6:if(dS[i]===0){if(autonomousFoodOn){if(smartFoodOn){const ok=a.c>0;if(ok){smartSuccess++;a.tripSuccess+=.20*(1-a.tripSuccess);a.stuckTrips=Math.max(0,a.stuckTrips-1)}else{smartFailures++;a.tripSuccess*=.9}a.fi=clamp01(a.fi+(ok?.55:.03));a.fullSignal=clamp01(a.fullSignal+.23*clamp01((food/foodCap()-.55)/.4));a.confidence=Math.min(1,a.confidence+.18);a.nextForage=T+(ok?FOOD_POLICY.forageRefractory:300)}else{a.fi=clamp01(a.fi+.65);a.fs=clamp01(a.fs+.12);a.forecast=clamp01(a.forecast+.20);a.nextForage=T+FOOD_POLICY.forageRefractory;}}inAcc+=a.c;food=Math.min(foodCap(),food+a.c);a.c=0;choose(a)}else descend(a,dS);break}}
+function shape(size){const k=rnd()*5|0,a=rnd()*Math.PI,ca=Math.cos(a),sa=Math.sin(a),p1=rnd()*6.28,p2=rnd()*6.28,e=.55+rnd()*.45,cs=[];
+ if(k===3){const n=1+(rnd()*2|0);for(let i=0;i<n;i++){const t=rnd()*6.28;cs.push([Math.cos(t)*size*.9,Math.sin(t)*size*.9,.55+rnd()*.3])}}
+ const R=Math.ceil(size*2)+1,out=[];
+ for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++){let ok=0;
+  if(k===0)ok=dx*dx/(size*size)+dy*dy/((size*e)**2)<=1;
+  else if(k===1){const u=dx*ca+dy*sa,v=-dx*sa+dy*ca;ok=u*u/((size*1.3)**2)+v*v/((size*.6)**2)<=1}
+  else if(k===2){const d=Math.hypot(dx,dy),f=Math.atan2(dy,dx);ok=d<=size*(1+.28*Math.sin(2*f+p1)+.2*Math.sin(3*f+p2))}
+  else if(k===3){ok=dx*dx+dy*dy<=size*size;for(const c of cs)if(Math.hypot(dx-c[0],dy-c[1])<=size*c[2]){ok=1;break}}
+  else ok=dx*dx/((size*1.8)**2)+dy*dy/(Math.max(2.8,size*.45)**2)<=1;
+  if(ok)out.push([dx,dy])}
+ return out}
+function makeLink(){
+ const A=openList[rnd()*openList.length|0],ax=A%W,ay=(A/W)|0;if(ay<4||nOpen(A)>2)return false;
+ const vis=[A];ltmp[A]=0;let h=0;
+ while(h<vis.length){const c=vis[h++],d=ltmp[c];if(d>=90)continue;const x=c%W;for(const n of[x>0?c-1:-1,x<W-1?c+1:-1,c-W,c+W]){if(n<0||n>=N||!grid[n]||ltmp[n]>=0)continue;ltmp[n]=d+1;vis.push(n)}}
+ let B=-1,bs=0;
+ for(let k=0;k<40;k++){const b=openList[rnd()*openList.length|0],eu=Math.hypot(b%W-ax,((b/W)|0)-ay);if(eu<8||eu>36||nOpen(b)>2||(b/W|0)<4)continue;
+  const pd=ltmp[b]>=0?ltmp[b]:120;if(pd>30&&pd/eu>3&&pd/eu>bs){bs=pd/eu;B=b}}
+ for(const c of vis)ltmp[c]=-1;
+ if(B<0)return false;
+ const bx=B%W,by=(B/W)|0,cells=[];let x=ax,y=ay;
+ for(let g=0;g<120&&(x!==bx||y!==by);g++){const dx=bx-x,dy=by-y;if(rnd()*(Math.abs(dx)+Math.abs(dy))<Math.abs(dx))x+=Math.sign(dx);else y+=Math.sign(dy);if(x!==bx||y!==by)cells.push(y*W+x)}
+ if(cells.length<3||cells.length>50)return false;
+ for(const j of cells){const X=j%W,Y=(j/W)|0;if(X<2||X>W-3||Y<2||Y>H-3||grid[j]||planMask[j])return false}
+ for(const j of cells)tmp[j]=1;let clear=true;
+ for(let k=2;k<cells.length-2&&clear;k++){const j=cells[k],X=j%W,Y=(j/W)|0;for(let dy=-1;dy<=1&&clear;dy++)for(let dx=-1;dx<=1;dx++){const n=(Y+dy)*W+X+dx;if((grid[n]||planMask[n])&&!tmp[n]){clear=false;break}}}
+ for(const j of cells)tmp[j]=0;
+ if(!clear)return false;
+ for(const j of cells){planMask[j]=1;planType[j]=1;pending++;pendT[1]++}
+ links++;dirty=1;return true}
+function gen(type,o){const pop=ants.length,x0=o%W,y0=(o/W)|0;
+ if(y0<(type===5?8:2)||(type===5&&y0>70))return null;
+ if(type===5&&ent.some(e=>Math.abs(e%W-x0)<25))return null;
+ let dn=0;for(let dy=-4;dy<=4;dy++)for(let dx=-4;dx<=4;dx++){const X=x0+dx,Y=y0+dy;if(X>=0&&X<W&&Y>=0&&Y<H&&grid[Y*W+X]===1)dn++}
+ if(dn>24)return null;
+ const r=rnd();let th=type===5?-1.5708:y0<45?Math.PI*(.25+.5*rnd()):r<.4?Math.PI*(.04+.2*rnd()):r<.8?Math.PI*(.76+.2*rnd()):Math.PI*(.3+.4*rnd());
+ let fx=x0,fy=y0,cx=x0,cy=y0,ok=1;
+ const L=type===5?y0+6:type===1?16+(rnd()*26|0):6+(rnd()*14|0),cells=[],cc=[];
+ for(let s=0;s<L*3&&cells.length<L;s++){
+  th+=(rnd()-.5)*.3;if(type===5)th=-1.5708+(rnd()-.5)*1;
+  fx+=Math.cos(th);fy+=Math.sin(th);const nx=Math.round(fx),ny=Math.round(fy);if(nx===cx&&ny===cy)continue;
+  const seg=(nx!==cx&&ny!==cy)?[[nx,cy],[nx,ny]]:[[nx,ny]];
+  for(const[X,Y]of seg){if(X<2||X>W-3||Y<0||Y>H-3||(Y===0&&type!==5)){ok=0;break}const j=Y*W+X;if(grid[j]||planMask[j]){ok=0;break}cells.push(j)}
+  if(!ok)break;cx=nx;cy=ny;if(type===5&&cy<=0)break}
+ if(!ok||cells.length<5||(type===5&&cy!==0))return null;
+ for(const j of cells)tmp[j]=1;
+ const nbc=cells.length,laneK=[],sg=rnd()<.5?1:-1;
+ for(let k=0;k<nbc;k++){const j=cells[k],pj=cells[Math.max(0,k-1)],nj=cells[Math.min(nbc-1,k+1)],dx=(nj%W)-(pj%W),dy=((nj/W)|0)-((pj/W)|0),b=Math.abs(dx)>=Math.abs(dy)?j+sg*W:j+sg,bx=b%W,by=(b/W)|0;
+  if(bx<2||bx>W-3||by<(type===5?0:1)||by>H-3||grid[b]||planMask[b]||tmp[b])continue;laneK.push(k);cells.push(b);tmp[b]=1}
+ if(type===2||type===3){const size=4.4+Math.pow(rnd(),1.4)*(4+Math.min(7,pop/35)),mx=cx+Math.round(Math.cos(th)*size*1.1),my=cy+Math.round(Math.sin(th)*size*.9),all=[];
+  for(const[dx,dy]of shape(size)){const X=mx+dx,Y=my+dy;if(X<2||X>W-3||Y<3||Y>H-3)continue;const j=Y*W+X;if(grid[j]||planMask[j]||tmp[j])continue;tmp[j]=2;all.push(j)}
+  const adj=j=>{const x=j%W;return tmp[j-W]===2||tmp[j+W]===2||(x>0&&tmp[j-1]===2)||(x<W-1&&tmp[j+1]===2)};
+  let ex=cx,ey=cy,g=0,bad=0;
+  while(!adj(ey*W+ex)&&g++<14){const ddx=mx-ex,ddy=my-ey;if(Math.abs(ddx)>Math.abs(ddy))ex+=Math.sign(ddx);else ey+=Math.sign(ddy);const j=ey*W+ex;if(ex<2||ex>W-3||ey<1||ey>H-3||grid[j]||planMask[j]||tmp[j]===2){bad=1;break}cells.push(j);tmp[j]=1}
+  const e0=ey*W+ex,q=[];
+  if(!bad)for(const n of[e0-W,e0+W,e0-1,e0+1])if(tmp[n]===2){tmp[n]=3;q.push(n)}
+  for(let h=0;h<q.length;h++){const c=q[h],x=c%W;for(const n of[x>0?c-1:-1,x<W-1?c+1:-1,c-W,c+W])if(n>=0&&n<N&&tmp[n]===2){tmp[n]=3;q.push(n)}}
+  for(const j of all){if(tmp[j]===3){tmp[j]=1;cc.push(j)}else tmp[j]=0}
+  if(bad){for(const j of cells)tmp[j]=0;for(const j of cc)tmp[j]=0;return null}}
+ for(const j of cc)tmp[j]=1;
+ let clear=type>1&&type<4?cc.length>=12:true;
+ const chk=(j,r)=>{const x=j%W,y=(j/W)|0;for(let dy=-r;dy<=r&&clear;dy++)for(let dx=-r;dx<=r;dx++){const X=x+dx,Y=y+dy;if(X<0||X>=W||Y<0||Y>=H)continue;const n=Y*W+X;if((grid[n]||planMask[n])&&!tmp[n]){clear=false;break}}};
+ for(let k=3;k<nbc;k++)chk(cells[k],type===1?2:1);for(let q=0;q<laneK.length;q++)if(laneK[q]>=3)chk(cells[nbc+q],type===1?2:1);for(let k=nbc+laneK.length;k<cells.length;k++)chk(cells[k],1);for(const j of cc)chk(j,1);
+ for(const j of cells)tmp[j]=0;for(const j of cc)tmp[j]=0;
+ return clear?{type,cells,cc,cy}:null}
+function score(p,o){const oN=openList.length,d=Math.max(0,dE[o]);let s=rnd()*2;
+ if(p.type===1){s-=Math.abs(p.cy-Math.min(H-25,18+oN/38))*.35;if(p.cy>H-14)s-=20}
+ else if(p.type===3){s-=Math.abs(p.cy-Math.min(H-25,35+oN/28))*.5;s+=Math.min(d,150)*.04}
+ else if(p.type===2){s-=Math.abs(p.cy-Math.min(120,22+oN/75))*.5;s-=Math.min(d,200)*.05}
+ return s}
+function makePlan(type){let best=null,bs=-1e9;
+ const tg=type===3?Math.min(H-25,35+openList.length/28):type===2?Math.min(120,22+openList.length/75):0;
+ const os=[];for(let k=0;k<(tg?80:30);k++)os.push(openList[rnd()*openList.length|0]);
+ if(!tg)os.sort((u,v)=>nOpen(u)-nOpen(v)+(rnd()-.5)*1.6);
+ if(tg)os.sort((u,v)=>Math.abs(((u/W)|0)-tg)-Math.abs(((v/W)|0)-tg));
+ for(const o of os.slice(0,30)){const p=gen(type,o);if(!p)continue;const sc=score(p,o);if(sc>bs){bs=sc;best=p}}
+ if(!best)return false;
+ for(const j of best.cells){planMask[j]=1;planType[j]=1;pending++;pendT[1]++}
+ for(const j of best.cc){planMask[j]=1;planType[j]=best.type;pending++;pendT[best.type]++}
+ dirty=1;return true}
+function planner(){const pop=ants.length;if(T%400===0){reliefAttempts++;if(planReliefDoor())return}if(jamMax>=30&&pending<300&&widen())return;popAvg+=(pop-popAvg)*.02;const f=openList.length>160+popAvg*11&&pending<5?1:0;if(f!==fillOn){fillOn=f;dirty=1}
+ if(fCount>=14||pending>=500||openList.length+pending>=Math.min(160+Math.max(pop*6,popAvg*9),N*.42))return;
+ const fb=broodCells.length-brood.length,chC=storage.length+broodCells.length+room.length,tunC=openList.length-chC;let type=1;
+ if(pendT[3]===0&&fb<20+pop*.9)type=3;
+ else if(pendT[2]===0&&(demandStorageOn ? storage.length<storageGoal : (storage.length<6+pop*.3||(food>foodCap()*.8&&storage.length<pop*.6))))type=2;
+ else if(pop>40&&ent.length<6&&rnd()<.08)type=5;
+ else if(pop>50&&pending<150&&rnd()<.2&&makeLink())return;
+ else if(tunC>60+chC*.9){if(pendT[2]===0&&pendT[3]===0)type=broodCells.length<pop*1.2?3:storage.length<(demandStorageOn?storageGoal:pop*.5)?2:1}
+ makePlan(type)}
+function alternateLanding(x){
+ let best=-1,score=1e9;
+ for(const e of ent){const xx=e%W;if(Math.abs(xx-x)>9)continue;
+  for(const j of[e+W,e]){
+   if(j>=N||!grid[j]||occ[j]||dE[j]<0||dE[j]>1)continue;
+   const v=2*Math.abs(xx-x)+occN(j)*.7+(j<W?1:0);
+   if(v<score){score=v;best=j}
+  }
+ }
+ return best
+}
+function makeSurface(){const s={t:Math.round(DAY*.3),rain:0,rainT:0,cloud:0,pred:null,patches:[],out:[],raiders:[],mounds:{},ab:+$('ab').value/10};
+ s.h=()=>Math.sin(2*Math.PI*((s.t/DAY%1)-.25));
+ s.canForage=()=>!s.rain&&s.patches.some(p=>p.a-p.res>=1);
+ s.addPatch=()=>{const a=(40+rnd()*80)*Math.max(.5,s.ab);s.patches.push({x:10+rnd()*280,a,max:a,res:0,seed:Array.from({length:14},()=>[rnd()*2-1,rnd()]),col:rnd()<.5?'#d9772b':'#5aa83c'})};
+ s.spawnPred=()=>{s.pred={x:rnd()*300,v:(rnd()-.5)*.1,t:1000+rnd()*1500|0}};
+ s.send=a=>{let b=null,bs=0;for(const p of s.patches){const f=p.a-p.res;if(f<1||(s.pred&&Math.abs(s.pred.x-p.x)<70))continue;const sc=f/(Math.abs(p.x-a.x)+30);if(sc>bs){bs=sc;b=p}}
+  if(!b)return false;b.res++;s.out.push({a,x:a.x,ex:a.x,ph:0,t:0,p:b,c:0,y:rnd()*10});return true};
+ const rel=q=>{if(q.ph<2){q.p.res--;q.ph=2}};
+ s.tick=()=>{s.t++;
+  if(s.rain){if(--s.rainT<=0)s.rain=0}else if(rnd()<1/9000){s.rain=1;s.rainT=600+rnd()*900|0}
+  s.cloud+=((s.rain?1:0)-s.cloud)*.002;
+  if(s.pred){s.pred.x+=s.pred.v;if(--s.pred.t<=0)s.pred=null}else if(rnd()<1/7000)s.spawnPred();
+  if(s.patches.length<3+s.ab*3&&rnd()<s.ab/250)s.addPatch();
+  const night=s.h()<=.02;
+  for(let k=s.out.length-1;k>=0;k--){const q=s.out[k];if(q.a.dead){if(q.ph<2)q.p.res--;s.out.splice(k,1);continue}
+   if(s.rain||(s.pred&&Math.abs(s.pred.x-q.x)<60))rel(q);
+   const hz=.00012+(night?.00012:0)+(s.rain?.0005:0)+(s.pred&&Math.abs(s.pred.x-q.x)<45?.004:0);
+   if(rnd()<hz){q.a.dead=1;if(q.ph<2)q.p.res--;s.out.splice(k,1);continue}
+   if(q.ph===0){if(q.p.a<1){rel(q);continue}const d=q.p.x-q.x;if(Math.abs(d)<1.5){q.ph=1;q.t=25}else q.x+=Math.sign(d)*1.2}
+   else if(q.ph===1){if(--q.t<=0){if(q.p.a>=1){q.c=Math.min(2,q.p.a|0);q.p.a-=q.c}rel(q)}}
+   else{const d=q.ex-q.x;if(Math.abs(d)<1.5){const a=q.a;let dj=grid[q.ex+W]?q.ex+W:q.ex;
+    if(occ[dj]){if(!flowFixOn)continue;dj=alternateLanding(q.ex);if(dj<0)continue;returnDiversions++}
+    a.x=dj%W;a.y=(dj/W)|0;put(a,dj);a.p=-1;a.c=q.c;a.s=q.c?6:0;a.t=30;s.out.splice(k,1)}else q.x+=Math.sign(d)*1.4}}
+  doorAlarm=0;
+  for(let k=s.raiders.length-1;k>=0;k--){const r=s.raiders[k];r.t++;
+   if(r.ex<0||!grid[r.ex]){let b=-1,bd=1e9;for(const e of ent){const dd=Math.abs(e%W-r.x);if(dd<bd){bd=dd;b=e%W}}r.ex=b;if(b<0){s.raiders.splice(k,1);continue}}
+   const d=r.ex-r.x;if(Math.abs(d)>1.5){r.x+=Math.sign(d)*1.1;if(Math.abs(d)<45)doorAlarm=1;
+    for(const q of s.out)if(q.ph<2&&Math.abs(q.x-r.x)<6&&rnd()<.04){q.a.dead=1;q.p.res--;q.ph=2;lostF++}}
+   else{doorAlarm=1;const dj=grid[r.ex+W]?r.ex+W:r.ex;if(!occ[dj]){const hp=r.hp||6,f={en:1,s:11,x:dj%W,y:(dj/W)|0,hp,max:hp,atk:1.2+Math.min(.8,raids*.05),loot:0,t:0,p:-1,w:0,want:-1,wt:-9,yl:-9,id:++idc,dead:0};put(f,dj);foes.push(f);entered++;s.raiders.splice(k,1)}
+   else{const o=occA[dj];if(o&&!o.en&&o!==queenA&&rnd()<.3){o.hp-=1.2;if(o.hp<=0){o.dead=1;clr(dj);if(o.sol)lostS++;else lostW++}}
+    let sl=0;for(const n of nbr(dj)){const q=occA[n];if(q&&!q.en&&q!==queenA&&(q.sol||q.s===10))sl+=q.sol?1:.4}if(o&&!o.en&&(o.sol))sl+=1;
+    r.hp=(r.hp||6);if(sl>0&&rnd()<.35){r.hp-=2*Math.min(3,sl);if(r.hp<=0){s.raiders.splice(k,1);repelled++;continue}}
+    if(r.t>2500)s.raiders.splice(k,1)}}}
+  for(const q of s.out)if(q.ph<2&&s.raiders.some(r=>Math.abs(q.x-r.x)<50))rel(q);
+  s.patches=s.patches.filter(p=>p.a>=1||p.res>0)};
+ for(let i=0;i<4;i++)s.addPatch();return s}
+function tick(){T++;trainBudget=24;vacancyBudget=10;S.tick();
+ if(dirty&&T-lastB>=10)rebuild();
+ if(T%20===0)planner();
+ if(T%500===0)maintain();
+ foesStep();threat*=.99997;if(T>15000&&--raidT<=0){launchRaid();raidT=22000+rnd()*30000|0}
+ if(queenDead)layT=999;if(!queenDead&&queenHp<80)queenHp+=.004;
+ if(qMoving&&T%3===0)queenStep();
+ if(autonomousFoodOn&&T%40===0){if(smartFoodOn)smartQueenFoodSense();else queenFoodSense()}
+ cnt=cntN;cntN={dig:0,for:0,fill:0};
+ const nA=ants.length,off=rnd()*nA|0;for(let q=0;q<nA;q++){const a=ants[(q+off)%nA];if(a.dead)continue;stepAnt(a);const s=a.s;if(s>=1&&s<=3)cntN.dig++;else if(s>=4&&s<=6)cntN.for++;else if(s>=7)cntN.fill++}
+ if(T%100===0){
+   ir+=(inAcc/100-ir)*.04;inAcc=0;
+   physicalNeedEMA+=(physicalNeedBatch/100-physicalNeedEMA)*FOOD_POLICY.storageAlpha;
+   physicalNeedBatch=0;
+   if(demandStorageOn){const target=storageDemandTarget();storageGoal=Math.max(FOOD_POLICY.storageMin,
+       Math.round(.80*storageGoal+.20*target));}
+ }
+ wk.fill(0);for(const a of ants)if(!a.dead&&a.s!==0&&a.s!==5){const k=a.y*W+a.x;if(wk[k]<255)wk[k]++}
+ if(T%40===0)bfs(dBr,brood.length?brood.map(b=>b.i):room);
+ if(T%60===0)for(const i of openList)congestion[i]=congestion[i]*.85|0;
+ if(T%600===0){for(const i of openList){heat[i]>>=1;jam[i]>>=1}jamMax>>=1}
+ if(T%5===0)ants=ants.filter(a=>!a.dead);
+ if(--layT<=0){const pn=ants.length,mS=.7+1.3*pn/(pn+120),mF=autonomousFoodOn ? (.30+.7*clamp01(queenSignal*1.6)) : (.3+.7*Math.min(1,food/(foodCap()*.6)));layRate=mS*(autonomousFoodOn&&smartFoodOn ? (.14+.86*Math.pow(clamp01((queenSignal-.12)/.66),1.35)) : mF);layT=Math.max(5,18/layRate*(.7+.6*rnd()))|0;const br=(ants.length*.0002+.002)*.75+brood.length*.0008;if(!qMoving&&ants.length+brood.length<openList.length*.3&&(autonomousFoodOn ? (food>Math.max(3,brood.length*.20+2)&&queenSignal>.045) : (food-brood.length*.8-ants.length*.12>=1&&(food>foodCap()*.65||ir>br)))&&ants.length+brood.length<MAX&&broodCells.length)
+  for(let k=0;k<12;k++){const c=broodCells[rnd()*broodCells.length|0];if(c!==qi&&!broodAt[c]){broodAt[c]=1;brood.push({i:c,st:0,t:0,h:0});physicalNeedBatch+=.5;food-=.5;break}}}
+ const du=[200,500,300];
+ for(let k=brood.length-1;k>=0;k--){const b=brood[k];b.t++;
+  if(b.st===1){if(food>0){physicalNeedBatch+=.0015;food-=.0015;}else if(++b.h>350){broodAt[b.i]=0;brood.splice(k,1);continue}}
+  if(b.t>=du[b.st]){b.st++;b.t=0;if(b.st===3){if(ants.length<MAX&&!spawn(b.i%W,(b.i/W)|0,rnd()<Math.min(.3,.04+threat*.25))){b.st=2;b.t=du[2]-1;continue}broodAt[b.i]=0;brood.splice(k,1)}}}
+ const used=(ants.length*.0002+.002)*(S.h()>.02?1:.4);physicalNeedBatch+=used;food=Math.max(0,food-used)}
+function drawSurface(){const c=sc,w=900,h=200,gy=186,ph=S.t/DAY%1,hh=S.h(),L=Math.max(0,Math.min(1,hh*1.6+.35));
+ const mix=(a,b,t)=>a.map((v,i)=>Math.round(v+(b[i]-v)*t)),dk=1-S.cloud*.35;
+ const g=c.createLinearGradient(0,0,0,gy);g.addColorStop(0,`rgb(${mix([10,16,42],[110*dk+25,190*dk+10,240],L)})`);g.addColorStop(1,`rgb(${mix([20,28,70],[200,225*dk+8,250],L)})`);
+ c.fillStyle=g;c.fillRect(0,0,w,h);
+ if(L<.6){c.fillStyle=`rgba(255,255,255,${.7-L})`;for(const s of stars)c.fillRect(s[0],s[1],1.5,1.5)}
+ c.font='22px sans-serif';
+ if(hh>0){c.fillStyle='#ffd84a';c.beginPath();c.arc((ph-.25)*2*w,gy-18-hh*135,11,0,7);c.fill()}
+ else{const u=((ph<.25?ph+1:ph)-.75)*2;c.fillStyle='#e8ecf5';c.beginPath();c.arc(u*w,gy-18-Math.sin(Math.PI*u)*120,8,0,7);c.fill()}
+ c.fillStyle=`rgba(${L>.3?'245,245,250':'90,95,120'},${.15+.6*S.cloud})`;
+ for(let k=0;k<5;k++){const x=((k*200+S.t*.03)%1100)-100;c.beginPath();c.ellipse(x,28+k%3*18,60,14,0,0,7);c.ellipse(x+30,22+k%3*18,35,12,0,0,7);c.fill()}
+ if(S.rain){c.strokeStyle='rgba(150,190,255,.6)';c.beginPath();for(let k=0;k<110;k++){const x=rnd()*w,y=rnd()*gy;c.moveTo(x,y);c.lineTo(x-3,y+9)}c.stroke()}
+ c.fillStyle=`rgb(${mix([18,36,20],[84,145,60],L)})`;c.fillRect(0,gy,w,6);c.fillStyle=`rgb(${mix([30,20,14],[112,76,46],L)})`;c.fillRect(0,gy+6,w,h-gy);
+ for(const p of S.patches){c.fillStyle=p.col;const n=Math.min(14,Math.ceil(p.a/6)),r=2+p.a/p.max*3;for(let k=0;k<n;k++){const s=p.seed[k];c.beginPath();c.arc(p.x*3+s[0]*14,gy-3-s[1]*7,r,0,7);c.fill()}}
+ for(const i of ent){const x=(i%W)*3+1.5,n=S.mounds[i%W]||0,m=Math.sqrt(n);
+  c.fillStyle=`rgb(${mix([30,20,14],[130,90,56],L)})`;c.beginPath();c.moveTo(x-6-m*3,gy+1);c.lineTo(x,gy-m*1.8-1);c.lineTo(x+6+m*3,gy+1);c.fill();
+  c.fillStyle='#120c08';c.beginPath();c.ellipse(x,gy+3,4,3,0,0,7);c.fill()}
+ for(const q of S.out){c.fillStyle=L>.3?'#222':'#ddd';c.fillRect(q.x*3-2,gy-4-q.y*.4,4,3);if(q.c){c.fillStyle='#e8a02b';c.fillRect(q.x*3-1,gy-7-q.y*.4,3,3)}}
+ for(const r of S.raiders){c.fillStyle='#ff1744';c.fillRect(r.x*3-3,gy-5-r.y*.3,6,4);c.fillStyle='#fff';c.fillRect(r.x*3-1,gy-4-r.y*.3,2,1)}
+ if(S.pred){const x=S.pred.x*3;c.strokeStyle='rgba(255,60,60,.6)';c.setLineDash([4,4]);c.beginPath();c.arc(x,gy,135,Math.PI,0);c.stroke();c.setLineDash([]);c.fillText('🕷',x-11,gy-2)}
+ c.fillStyle='rgba(0,0,0,.45)';c.fillRect(6,6,150,22);c.fillStyle='#fff';c.font='13px sans-serif';
+ const hr=ph*24|0;c.fillText(`${S.rain?'🌧 雨':S.cloud>.3?'☁ 曇り':hh>0?'☀ 晴れ':'🌙 夜'}　${String(hr).padStart(2,'0')}:${String((ph*24%1*60)|0).padStart(2,'0')}`,12,22)}
+const RC=['#f2e8d5','#ff9d3a','#ff9d3a','#e84a3a','#7be07a','#000','#38d6c8','#b58cff','#b58cff','#000','#ffeb3b'],BC=['#ffffff','#f5e9b8','#c9a46a'];
+function drawGrid(){
+ const fill=Math.round(Math.min(1,food/foodCap())*storage.length);
+ for(let k=0;k<fill;k++)fm[storage[k]]=1;
+ const showCongestion=$('hm').checked;
+ for(let i=0;i<N;i++){
+  const t=grid[i];px[i]=t===0?(planMask[i]?planC[i]:base[i]):t===2?(fm[i]?GOLD:TC[2]):TC[t];
+  if(showCongestion&&t&&congestion[i]>4){
+   const h=Math.min(.88,congestion[i]/120),c=px[i];
+   px[i]=C(((c&255)*(1-h)+245*h)|0,(((c>>>8)&255)*(1-h)+85*h)|0,(((c>>>16)&255)*(1-h)+30*h)|0)
+  }
+ }
+ for(let k=0;k<fill;k++)fm[storage[k]]=0;
+ ox.putImageData(img,0,0);gx.imageSmoothingEnabled=false;gx.drawImage(off,0,0,900,900);
+ for(const b of brood){gx.fillStyle=BC[b.st];const x=(b.i%W)*3,y=((b.i/W)|0)*3;gx.fillRect(x,y,3,3)}
+ const col=$('cc').checked;
+ for(const a of ants){if(a.dead||a.s===5)continue;gx.fillStyle=a.s===10?'#ffeb3b':a.sol?'#9c27b0':col?RC[a.s]:'#f2e8d5';if(a.sol)gx.fillRect(a.x*3-.5,a.y*3-.5,4,4);else gx.fillRect(a.x*3,a.y*3,3,3)}
+ for(const f of foes){gx.fillStyle='#ff1744';gx.fillRect(f.x*3-.5,f.y*3-.5,4,4)}
+ gx.fillStyle='#ff5c8a';gx.fillRect((qi%W)*3-2,((qi/W)|0)*3-2,7,7)}
+function info(){let n=Array(11).fill(0);for(const a of ants)n[a.s]++;
+ const e=brood.filter(b=>b.st===0).length,l=brood.filter(b=>b.st===1).length,p=brood.length-e-l;
+ const R=[['日数',(T/DAY|0)+1+(S.t/DAY|0)*0],['働きアリ総数',ants.length],['巣内',ants.length-n[5]],['地上',S.out.length],['掘削/運土',n[1]+n[2]+n[3]],['埋め戻し',n[7]+n[8]],['採餌',n[4]+n[5]+n[6]],['卵/幼虫/蛹',`${e}/${l}/${p}`],['食料在庫',food.toFixed(1)+' / '+foodCap().toFixed(0)],['需要推定(単位/千ティック)',(physicalNeedEMA*1000).toFixed(2)],['貯蔵室の目標マス数',storageGoal],['余剰貯蔵室の転用',storageRecycles],['採餌の局所判断',forageChoices],['食料観測/接触共有',foodObservations+' / '+contactsShared],['女王の供給予測',queenSignal.toFixed(2)],['採餌の成功 / 失敗',smartSuccess+' / '+smartFailures],['食料不足による掘削抑制',smartSuppressedDig],['掘った面積',openList.length+' マス'],['入口',ent.length+' 箇所'],['排出した土',soilOut],['埋め戻したマス',filled],['連絡通路',links],['渋滞での拡幅',widens],['局所迂回',localDetours],['後退',localBacktracks],['同方向の流れで移動',localFlowMoves],['局所混雑検出',localBlockEvents],['連鎖移動',trainMoves],['空きマス伝播による救出',vacancyRescues],['伝播移動の延べ匹数',vacancyMoved],['伝播の失敗',vacancyFails],['入口の着地点変更',returnDiversions],['通行混雑で採餌を調整',trafficDeferrals],['通行停止で採餌を中断',stalledForagers],['占有による足止め',blockedByAnt],['到達距離場なし',blockedWithoutRoute],['掘削先不在の役割解除',digDemotions],['埋め戻し先不在の役割解除',fillDemotions],['掘削先の占有検出',frontierBlocked],['経路規則による停滞',blockedByMoveRule],['渋滞列の救出',chainRescues],['待機アリの退避',yieldedMoves],['自発的な待機位置調整',spaceRepositions],['出口付近からの退避',spaceDoorClears],['追加出口計画',reliefDoors],['すれ違い(幅2以上)',passes],['強制入替(幅1)',swaps],['部屋に降ろした土',spoil],['部屋の役割交換',roleSwaps],['トンネル化した部屋',merges],['女王の引っ越し',qMoves],['兵隊アリ',ants.filter(a=>a.sol).length],['襲撃/撃退',raids+' / '+repelled],['侵入した敵',entered],['侵入者(巣内/地上)',foes.length+' / '+S.raiders.length],['戦死(働き/兵隊)',lostW+' / '+lostS],['奪われた幼虫',lostB],['襲われた採餌役',lostF],['女王HP',queenDead?'死亡':queenHp.toFixed(0)],['産卵ペース',(1000*layRate/18).toFixed(0)+' 個/千ティック'],['地上のエサ場',S.patches.length]];
+ $('info').innerHTML=R.map(r=>`<div>${r[0]}: <b>${r[1]}</b></div>`).join('')}
+let paused=0,fr=0;
+function frame(){if(!paused)for(let k=0,s=+$('sp').value;k<s;k++)tick();drawGrid();drawSurface();if(fr++%6===0)info();requestAnimationFrame(frame)}
+$('pp').onclick=e=>{paused=!paused;e.target.textContent=paused?'再開':'一時停止'};
+$('rs').onclick=reset;
+$('pspace').onchange=e=>{personalSpaceOn=e.target.checked};
+$('autof').onchange=e=>{autonomousFoodOn=e.target.checked};
+$('smartf').onchange=e=>{smartFoodOn=e.target.checked};
+$('dstore').onchange=e=>{demandStorageOn=e.target.checked};
+$('flowfix').onchange=e=>{flowFixOn=e.target.checked};
+$('ab').oninput=e=>{S.ab=+e.target.value/10};
+$('br').onclick=()=>{S.rain=1;S.rainT=900};
+$('bp').onclick=()=>S.spawnPred();
+$('bx').onclick=()=>launchRaid();
+$('bf').onclick=()=>{for(let i=0;i<3;i++)S.addPatch()};
+reset();frame();
+</script></body></html>
